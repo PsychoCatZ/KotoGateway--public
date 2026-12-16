@@ -1,0 +1,124 @@
+{
+  "id": "KotoErrorNotify",
+  "name": "KotoGateway · Error alerts",
+  "active": false,
+  "nodes": [
+    {
+      "name": "On workflow error",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "id": "c2f80e20-510a-456a-b16d-29f0c793ba00",
+      "parameters": {}
+    },
+    {
+      "name": "Prepare safe alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        250,
+        0
+      ],
+      "id": "c2f80e21-510a-456a-b16d-29f0c793ba01",
+      "parameters": {
+        "jsCode": "const event = $input.first().json;\nconst sources = {\n  KotoTelegramMVP2: 'Приём Telegram',\n  KotoLunaClassify: 'Классификация Luna',\n  KotoMarkdownCard: 'Экспорт Markdown',\n  KotoTelegramSend: 'Отправка реплая'\n};\nconst workflowId = event.workflow?.id;\nif (!Object.hasOwn(sources, workflowId)) return [];\n\nconst run = event.execution;\nconst stage = run?.lastNodeExecuted ?? event.trigger?.error?.node?.name ?? 'Запуск воркфлоу';\nconst safeStage = typeof stage === 'string' && /^[\\p{L}\\p{N} ._()–-]{1,100}$/u.test(stage)\n  ? stage : 'Не определён';\nconst execution = /^\\d+$/.test(String(run?.id ?? '')) ? String(run.id) : null;\nconst text = [\n  '⚠️ КотоШлюз · сбой',\n  'Воркфлоу: ' + sources[workflowId],\n  'Этап: ' + safeStage,\n  execution ? 'Выполнение n8n: #' + execution : null\n].filter(Boolean).join('\\n');\nreturn [{json: {text}}];"
+      }
+    },
+    {
+      "name": "Read alert recipient",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        500,
+        0
+      ],
+      "id": "c2f80e22-510a-456a-b16d-29f0c793ba02",
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT chat_id::text AS chat_id FROM telegram_source WHERE singleton;",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "KotoPostgresCred",
+          "name": "KotoGateway PostgreSQL"
+        }
+      }
+    },
+    {
+      "name": "Send alert",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        750,
+        0
+      ],
+      "id": "c2f80e23-510a-456a-b16d-29f0c793ba03",
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "={{ $json.chat_id }}",
+        "text": "={{ $('Prepare safe alert').first().json.text }}",
+        "replyMarkup": "none",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "disable_web_page_preview": true
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "KotoTelegramReply",
+          "name": "KotoGateway Telegram API"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "On workflow error": {
+      "main": [
+        [
+          {
+            "node": "Prepare safe alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare safe alert": {
+      "main": [
+        [
+          {
+            "node": "Read alert recipient",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read alert recipient": {
+      "main": [
+        [
+          {
+            "node": "Send alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false,
+    "executionTimeout": 60,
+    "callerPolicy": "workflowsFromSameOwner"
+  }
+}

@@ -1,0 +1,192 @@
+{
+  "id": "KotoTelegramSend",
+  "name": "KotoGateway · Telegram reply",
+  "active": false,
+  "nodes": [
+    {
+      "id": "aa230001-280e-4e16-a32e-07c04cb4c000",
+      "name": "Every 15 seconds",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "seconds",
+              "secondsInterval": 15
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "aa230001-280e-4e16-a32e-07c04cb4c001",
+      "name": "Claim delivery",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        250,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH exhausted AS (\n  UPDATE telegram_delivery\n  SET status = 'failed', detail = 'lease_expired', lease_until = NULL\n  WHERE kind = 'reply' AND status = 'processing' AND lease_until <= now() AND attempts >= 3\n), candidate AS (\n  SELECT delivery.inbox_id FROM telegram_delivery AS delivery\n  JOIN telegram_inbox AS inbox ON inbox.id = delivery.inbox_id\n  JOIN telegram_source AS source\n    ON source.bot_id = inbox.bot_id\n   AND source.chat_id::text = inbox.payload #>> '{message,chat,id}'\n   AND source.sender_id::text = inbox.payload #>> '{message,from,id}'\n  JOIN telegram_delivery AS card ON card.inbox_id = inbox.id AND card.kind = 'export'\n  WHERE delivery.kind = 'reply' AND delivery.attempts < 3\n    AND inbox.payload #>> '{message,chat,type}' = 'private'\n    AND inbox.payload #>> '{message,message_id}' ~ '^[1-9][0-9]{0,15}$'\n    AND (card.status IN ('done', 'failed') OR (card.status = 'pending' AND card.attempts > 0))\n    AND ((delivery.status = 'pending' AND delivery.next_attempt_at <= now())\n      OR (delivery.status = 'processing' AND delivery.lease_until <= now()))\n  ORDER BY delivery.next_attempt_at, delivery.inbox_id\n  FOR UPDATE OF delivery SKIP LOCKED LIMIT 1\n), claimed AS (\n  UPDATE telegram_delivery AS delivery\n  SET status = 'processing', attempts = delivery.attempts + 1,\n      lease_until = now() + interval '2 minutes'\n  FROM candidate\n  WHERE delivery.inbox_id = candidate.inbox_id AND delivery.kind = 'reply'\n  RETURNING delivery.inbox_id, delivery.attempts\n)\nSELECT claimed.inbox_id::text AS id, claimed.attempts, inbox.payload,\n       inbox.status AS inbox_status, inbox.classification, inbox.received_at,\n       card.status AS export_status\nFROM claimed\nJOIN telegram_inbox AS inbox ON inbox.id = claimed.inbox_id\nJOIN telegram_delivery AS card ON card.inbox_id = inbox.id AND card.kind = 'export';",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "KotoPostgresCred",
+          "name": "KotoGateway PostgreSQL"
+        }
+      }
+    },
+    {
+      "id": "aa230001-280e-4e16-a32e-07c04cb4c002",
+      "name": "Prepare delivery",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        500,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const row = $input.first().json;\nif (!row.id) return [];\nconst labels = { task: 'Задача', idea: 'Идея', read_later: 'Прочитать позже', note: 'Заметка' };\nconst result = row.classification ?? {};\nconst label = labels[result.category];\nconst text = [\n  row.inbox_status === 'needs_review' ? '📥 Оригинал сохранён. Нужно разобрать.' : '✅ Сохранено · ' + label,\n  result.title,\n  Array.isArray(result.tags) && result.tags.length ? 'Теги: ' + result.tags.join(', ') : '',\n  row.export_status === 'done' ? 'Obsidian · inbox/' + row.id + '.md' : 'Карточка Obsidian пока не готова.'\n].filter(Boolean).join('\\n');\nreturn [{ json: {\n  id: row.id, attempts: row.attempts, chatId: String(row.payload.message.chat.id),\n  messageId: row.payload.message.message_id,\n  text: text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')\n} }];"
+      }
+    },
+    {
+      "id": "aa230001-280e-4e16-a32e-07c04cb4c003",
+      "name": "Send Telegram reply",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        750,
+        0
+      ],
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "={{ $json.chatId }}",
+        "text": "={{ $json.text }}",
+        "replyMarkup": "none",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "reply_to_message_id": "={{ $json.messageId }}",
+          "disable_web_page_preview": true
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "KotoTelegramReply",
+          "name": "KotoGateway Telegram Bot"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "aa230001-280e-4e16-a32e-07c04cb4c004",
+      "name": "Check delivery",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1000,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const claim = $('Prepare delivery').first().json;\nconst response = $input.first().json;\nconst messageId = response.result?.message_id;\nconst ok = response.ok === true && Number.isSafeInteger(messageId);\nreturn [{ json: {\n  id: claim.id, attempts: claim.attempts,\n  status: ok ? 'done' : claim.attempts < 3 ? 'pending' : 'failed',\n  detail: ok ? null : 'telegram_delivery_failed',\n  messageId: ok ? messageId : null\n} }];"
+      }
+    },
+    {
+      "id": "aa230001-280e-4e16-a32e-07c04cb4c005",
+      "name": "Save delivery status",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1250,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE telegram_delivery\nSET status = $3::text, detail = $4::text, lease_until = NULL,\n    telegram_message_id = $5::bigint,\n    next_attempt_at = CASE WHEN $3::text = 'pending'\n      THEN now() + make_interval(secs => 30 * attempts)\n      ELSE next_attempt_at END\nWHERE inbox_id = $1::bigint AND kind = 'reply' AND attempts = $2::integer\n  AND status = 'processing' AND lease_until > now()\nRETURNING inbox_id, kind, status;",
+        "options": {
+          "queryReplacement": "={{ [$json.id, $json.attempts, $json.status, $json.detail, $json.messageId] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "KotoPostgresCred",
+          "name": "KotoGateway PostgreSQL"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every 15 seconds": {
+      "main": [
+        [
+          {
+            "node": "Claim delivery",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim delivery": {
+      "main": [
+        [
+          {
+            "node": "Prepare delivery",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare delivery": {
+      "main": [
+        [
+          {
+            "node": "Send Telegram reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Telegram reply": {
+      "main": [
+        [
+          {
+            "node": "Check delivery",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check delivery": {
+      "main": [
+        [
+          {
+            "node": "Save delivery status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false,
+    "executionTimeout": 60
+  }
+}

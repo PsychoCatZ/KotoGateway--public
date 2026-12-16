@@ -1,0 +1,2 @@
+docker/postgres/*.sh text eol=lf
+deploy/backup/*.sh text eol=lf

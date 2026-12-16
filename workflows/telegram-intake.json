@@ -1,0 +1,102 @@
+{
+  "id": "KotoTelegramMVP2",
+  "name": "KotoGateway · Telegram intake",
+  "active": false,
+  "nodes": [
+    {
+      "id": "a83ae383-12e3-48ae-be8d-4cfdc602e0ea",
+      "name": "Telegram webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "2001a60d-85e0-4ee2-945c-ea6767b1a089",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "kotogateway/telegram",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "KotoTelegramAuth",
+          "name": "KotoGateway Telegram Webhook"
+        }
+      }
+    },
+    {
+      "id": "30554d4f-31ea-4bb6-8ca6-ba97b6ffab1c",
+      "name": "Check owner and save original",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        260,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH event AS (\n  SELECT $1::jsonb AS payload\n), allowed AS (\n  SELECT config.bot_id, event.payload\n  FROM event\n  JOIN telegram_source AS config\n    ON config.singleton\n   AND event.payload #>> '{message,chat,type}' = 'private'\n   AND event.payload #>> '{message,chat,id}' = config.chat_id::text\n   AND event.payload #>> '{message,from,id}' = config.sender_id::text\n), supported AS (\n  SELECT bot_id, payload\n  FROM allowed\n  WHERE jsonb_typeof(payload->'update_id') = 'number'\n    AND payload->>'update_id' ~ '^[0-9]{1,16}$'\n    AND (\n      jsonb_typeof(payload #> '{message,text}') = 'string'\n      OR jsonb_typeof(payload #> '{message,caption}') = 'string'\n    )\n), inserted AS (\n  INSERT INTO telegram_inbox (bot_id, update_id, payload)\n  SELECT bot_id, (payload->>'update_id')::bigint, payload FROM supported\n  ON CONFLICT (bot_id, update_id) DO NOTHING\n  RETURNING id\n)\nSELECT CASE\n  WHEN EXISTS (SELECT FROM inserted) THEN 'accepted'\n  WHEN EXISTS (SELECT FROM supported) THEN 'duplicate'\n  ELSE 'ignored'\nEND AS status;",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json.body ?? null)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "KotoPostgresCred",
+          "name": "KotoGateway PostgreSQL"
+        }
+      }
+    },
+    {
+      "id": "97b96121-a890-41cc-8810-fd4d7b03153d",
+      "name": "Acknowledge delivery",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.4,
+      "position": [
+        520,
+        0
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: true } }}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Telegram webhook": {
+      "main": [
+        [
+          {
+            "node": "Check owner and save original",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check owner and save original": {
+      "main": [
+        [
+          {
+            "node": "Acknowledge delivery",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false
+  }
+}

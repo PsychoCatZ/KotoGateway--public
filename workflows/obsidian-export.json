@@ -1,0 +1,191 @@
+{
+  "id": "KotoMarkdownCard",
+  "name": "KotoGateway · Obsidian export",
+  "active": false,
+  "nodes": [
+    {
+      "id": "aa230000-280e-4e16-a32e-07c04cb4c000",
+      "name": "Every 15 seconds",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "seconds",
+              "secondsInterval": 15
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "aa230000-280e-4e16-a32e-07c04cb4c001",
+      "name": "Claim delivery",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        250,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH exhausted AS (\n  UPDATE telegram_delivery\n  SET status = 'failed', detail = 'lease_expired', lease_until = NULL\n  WHERE kind = 'export' AND status = 'processing' AND lease_until <= now() AND attempts >= 3\n), candidate AS (\n  SELECT delivery.inbox_id FROM telegram_delivery AS delivery\n  JOIN telegram_inbox AS inbox ON inbox.id = delivery.inbox_id\n  \n  WHERE delivery.kind = 'export' AND delivery.attempts < 3\n    \n    AND ((delivery.status = 'pending' AND delivery.next_attempt_at <= now())\n      OR (delivery.status = 'processing' AND delivery.lease_until <= now()))\n  ORDER BY delivery.next_attempt_at, delivery.inbox_id\n  FOR UPDATE OF delivery SKIP LOCKED LIMIT 1\n), claimed AS (\n  UPDATE telegram_delivery AS delivery\n  SET status = 'processing', attempts = delivery.attempts + 1,\n      lease_until = now() + interval '2 minutes'\n  FROM candidate\n  WHERE delivery.inbox_id = candidate.inbox_id AND delivery.kind = 'export'\n  RETURNING delivery.inbox_id, delivery.attempts\n)\nSELECT claimed.inbox_id::text AS id, claimed.attempts, inbox.payload,\n       inbox.status AS inbox_status, inbox.classification, inbox.received_at,\n       card.status AS export_status\nFROM claimed\nJOIN telegram_inbox AS inbox ON inbox.id = claimed.inbox_id\nJOIN telegram_delivery AS card ON card.inbox_id = inbox.id AND card.kind = 'export';",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "KotoPostgresCred",
+          "name": "KotoGateway PostgreSQL"
+        }
+      }
+    },
+    {
+      "id": "aa230000-280e-4e16-a32e-07c04cb4c002",
+      "name": "Prepare delivery",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        500,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const row = $input.first().json;\nif (!row.id) return [];\nconst original = row.payload.message;\nconst result = row.classification ?? {};\nconst title = result.title ?? 'Нужно разобрать';\nconst header = {\n  id: row.id, source: 'telegram', update_id: row.payload.update_id,\n  message_id: original.message_id ?? null, received_at: row.received_at,\n  status: row.inbox_status, category: result.category ?? null,\n  title, tags: result.tags ?? [], due_date: result.due_date ?? null,\n  priority: result.priority ?? null\n};\nconst fields = Object.entries(header).map(([key, value]) => key + ': ' + JSON.stringify(value));\nconst plain = value => String(value).replace(/[&<>]/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[character])\n  .replace(/[\\\\`*_{}\\[\\]#|>!~]/g, '\\\\$&');\nconst sources = [[original.text, original.entities], [original.caption, original.caption_entities]];\nconst links = new Set();\nconst fragments = [];\nfor (const [value, entities] of sources) {\n  if (typeof value !== 'string') continue;\n  fragments.push(value);\n  for (const entity of Array.isArray(entities) ? entities : []) {\n    if (entity.type === 'text_link' && typeof entity.url === 'string') links.add(entity.url);\n    if (entity.type === 'url' && Number.isInteger(entity.offset) && Number.isInteger(entity.length)) {\n      links.add(value.slice(entity.offset, entity.offset + entity.length));\n    }\n  }\n  for (const match of value.matchAll(/https?:\\/\\/[^\\s<>]+/gu)) links.add(match[0]);\n}\nconst content = fragments.join('\\n\\n');\nconst fence = '`'.repeat(Math.max(3, ...[...content.matchAll(/`+/g)].map(match => match[0].length + 1)));\nconst lines = ['---', ...fields, '---', '', '# ' + plain(title), ''];\nif (result.summary) lines.push(plain(result.summary), '');\nlines.push('## Оригинал', '', fence + 'text', content, fence, '');\nconst urls = [...links].filter(url => /^https?:\\/\\/[^<>\\s`]+$/i.test(url));\nif (urls.length) lines.push('## Ссылки', '', ...urls.map(url => '- <' + url + '>'), '');\nreturn [{ json: { id: row.id, attempts: row.attempts, markdown: lines.join('\\n') } }];"
+      }
+    },
+    {
+      "id": "aa230000-280e-4e16-a32e-07c04cb4c003",
+      "name": "Write Markdown",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        750,
+        0
+      ],
+      "parameters": {
+        "method": "PUT",
+        "url": "={{ 'http://exporter:8080/cards/' + $json.id }}",
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "text/markdown; charset=utf-8",
+        "body": "={{ $json.markdown }}",
+        "options": {
+          "timeout": 10000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "aa230000-280e-4e16-a32e-07c04cb4c004",
+      "name": "Check delivery",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1000,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const claim = $('Prepare delivery').first().json;\nconst response = $input.first().json;\nconst ok = response.statusCode === 200 && response.body?.ok === true;\nconst messageId = null;\nreturn [{ json: {\n  id: claim.id, attempts: claim.attempts,\n  status: ok ? 'done' : claim.attempts < 3 ? 'pending' : 'failed',\n  detail: ok ? null : 'export_failed',\n  messageId: ok ? messageId : null\n} }];"
+      }
+    },
+    {
+      "id": "aa230000-280e-4e16-a32e-07c04cb4c005",
+      "name": "Save delivery status",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1250,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE telegram_delivery\nSET status = $3::text, detail = $4::text, lease_until = NULL,\n    telegram_message_id = $5::bigint,\n    next_attempt_at = CASE WHEN $3::text = 'pending'\n      THEN now() + make_interval(secs => 30 * attempts)\n      ELSE next_attempt_at END\nWHERE inbox_id = $1::bigint AND kind = 'export' AND attempts = $2::integer\n  AND status = 'processing' AND lease_until > now()\nRETURNING inbox_id, kind, status;",
+        "options": {
+          "queryReplacement": "={{ [$json.id, $json.attempts, $json.status, $json.detail, $json.messageId] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "KotoPostgresCred",
+          "name": "KotoGateway PostgreSQL"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every 15 seconds": {
+      "main": [
+        [
+          {
+            "node": "Claim delivery",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim delivery": {
+      "main": [
+        [
+          {
+            "node": "Prepare delivery",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare delivery": {
+      "main": [
+        [
+          {
+            "node": "Write Markdown",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write Markdown": {
+      "main": [
+        [
+          {
+            "node": "Check delivery",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check delivery": {
+      "main": [
+        [
+          {
+            "node": "Save delivery status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false,
+    "executionTimeout": 60
+  }
+}
