@@ -1,0 +1,289 @@
+{
+  "id": "KotoVoiceTranscribe",
+  "name": "KotoGateway · Voice transcription",
+  "active": false,
+  "nodes": [
+    {
+      "id": "90b38ea0-510a-456a-b16d-29f0c793ba00",
+      "name": "Every 15 seconds",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "seconds",
+              "secondsInterval": 15
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "90b38ea1-510a-456a-b16d-29f0c793ba01",
+      "name": "Claim voice job",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        250,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH exhausted AS (\n  UPDATE telegram_inbox\n  SET status = 'needs_review', review_reason = 'voice_lease_expired', lease_until = NULL\n  WHERE status = 'transcribing' AND lease_until <= now() AND transcription_attempts >= 3\n), oversized AS (\n  UPDATE telegram_inbox\n  SET status = 'needs_review', review_reason = 'voice_too_large', lease_until = NULL\n  WHERE status = 'pending_transcription'\n    AND (CASE WHEN jsonb_typeof(payload #> '{message,voice,duration}') = 'number'\n             THEN (payload #>> '{message,voice,duration}')::numeric > 600 ELSE false END\n      OR CASE WHEN jsonb_typeof(payload #> '{message,voice,file_size}') = 'number'\n             THEN (payload #>> '{message,voice,file_size}')::numeric > 15000000 ELSE false END)\n  RETURNING id\n), candidate AS (\n  SELECT id FROM telegram_inbox\n  WHERE transcription_attempts < 3\n    AND ((status = 'pending_transcription' AND next_attempt_at <= now())\n      OR (status = 'transcribing' AND lease_until <= now()))\n    AND id NOT IN (SELECT id FROM oversized)\n  ORDER BY next_attempt_at, id\n  FOR UPDATE SKIP LOCKED LIMIT 1\n)\nUPDATE telegram_inbox AS inbox\nSET status = 'transcribing', transcription_attempts = inbox.transcription_attempts + 1,\n    lease_until = now() + interval '2 minutes'\nFROM candidate WHERE inbox.id = candidate.id\nRETURNING inbox.id::text, inbox.transcription_attempts AS attempts,\n          inbox.payload #>> '{message,voice,file_id}' AS file_id;",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "KotoPostgresCred",
+          "name": "KotoGateway PostgreSQL"
+        }
+      }
+    },
+    {
+      "id": "90b38ea2-510a-456a-b16d-29f0c793ba02",
+      "name": "Prepare voice job",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        500,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const row = $input.first().json;\nreturn row.id ? [{json: row}] : [];"
+      }
+    },
+    {
+      "id": "90b38ea3-510a-456a-b16d-29f0c793ba03",
+      "name": "Download Telegram voice",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        750,
+        0
+      ],
+      "parameters": {
+        "resource": "file",
+        "operation": "get",
+        "fileId": "={{ $json.file_id }}",
+        "download": true,
+        "additionalFields": {}
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "KotoTelegramReply",
+          "name": "KotoGateway Telegram API"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "90b38ea4-510a-456a-b16d-29f0c793ba04",
+      "name": "Prepare audio",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1000,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const item = $input.first();\nconst audio = item.binary?.data;\nif (!audio) throw Error('voice_binary_missing');\nconst extension = audio.fileName?.split('.').pop().toLowerCase();\nif (!['oga', 'ogg', 'wav', 'mp3', 'm4a', 'webm', 'flac', 'mp4', 'mpeg', 'mpga'].includes(extension)) {\n  throw Error('voice_format_unsupported');\n}\nif (extension === 'oga' || extension === 'ogg') {\n  audio.fileName = 'voice.ogg';\n  audio.fileExtension = 'ogg';\n  audio.mimeType = 'audio/ogg';\n}\nreturn [item];"
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "90b38ea5-510a-456a-b16d-29f0c793ba05",
+      "name": "Transcribe audio",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1250,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.openai.com/v1/audio/transcriptions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "contentType": "multipart-form-data",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "parameterType": "formBinaryData",
+              "name": "file",
+              "inputDataFieldName": "data"
+            },
+            {
+              "name": "model",
+              "value": "gpt-transcribe"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 65000,
+          "redirect": {
+            "redirect": {
+              "followRedirects": false
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "KotoLunaAuthCred",
+          "name": "KotoGateway Luna API"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "90b38ea6-510a-456a-b16d-29f0c793ba06",
+      "name": "Check transcript",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1500,
+        0
+      ],
+      "parameters": {
+        "jsCode": "const claim = $('Prepare voice job').first().json;\nconst response = $input.first().json;\nconst code = Number(response.statusCode);\nconst finish = (status, reason, transcript = null) =>\n  [{json: {id:claim.id, attempts:claim.attempts, status, reason, transcript}}];\nif (!code || code === 408 || code === 409 || code === 429 || code >= 500) {\n  return finish(claim.attempts < 3 ? 'pending_transcription' : 'needs_review',\n    code ? 'voice_http_' + code : 'voice_transport');\n}\nif (code !== 200) return finish('needs_review', 'voice_http_' + code);\nconst transcript = typeof response.body?.text === 'string' ? response.body.text.trim() : '';\nif (!transcript || transcript.length > 24000 || transcript.includes(String.fromCharCode(0))) {\n  return finish('needs_review', 'voice_invalid_transcript');\n}\nreturn finish('pending', null, transcript);"
+      }
+    },
+    {
+      "id": "90b38ea7-510a-456a-b16d-29f0c793ba07",
+      "name": "Save transcript",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1750,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE telegram_inbox\nSET status = $3::text,\n    review_reason = $4::text,\n    transcript = $5::text,\n    lease_until = NULL,\n    next_attempt_at = CASE WHEN $3::text = 'pending_transcription'\n        THEN now() + make_interval(secs => 30 * transcription_attempts)\n        ELSE now() END\nWHERE id = $1::bigint AND transcription_attempts = $2::integer\n  AND status = 'transcribing' AND lease_until > now()\nRETURNING id, status;",
+        "options": {
+          "queryReplacement": "={{ [$json.id, $json.attempts, $json.status, $json.reason, $json.transcript] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "KotoPostgresCred",
+          "name": "KotoGateway PostgreSQL"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every 15 seconds": {
+      "main": [
+        [
+          {
+            "node": "Claim voice job",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim voice job": {
+      "main": [
+        [
+          {
+            "node": "Prepare voice job",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare voice job": {
+      "main": [
+        [
+          {
+            "node": "Download Telegram voice",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Download Telegram voice": {
+      "main": [
+        [
+          {
+            "node": "Prepare audio",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Check transcript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare audio": {
+      "main": [
+        [
+          {
+            "node": "Transcribe audio",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Check transcript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Transcribe audio": {
+      "main": [
+        [
+          {
+            "node": "Check transcript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check transcript": {
+      "main": [
+        [
+          {
+            "node": "Save transcript",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "none",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false,
+    "saveExecutionProgress": false,
+    "executionTimeout": 100
+  }
+}
