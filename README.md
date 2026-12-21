@@ -160,3 +160,7 @@ docker compose up -d --wait
 | [workflows/error-alerts.json](workflows/error-alerts.json) | Общий обработчик неожиданных ошибок n8n |
 | [docker/exporter/server.mjs](docker/exporter/server.mjs) | Фильтрация URL, обращение к Jina Reader и атомарная запись Markdown |
 | [Initialize-Local.ps1](Initialize-Local.ps1) и [Initialize-TelegramIntake.ps1](Initialize-TelegramIntake.ps1) | Подготовка окружения, секретов и воркфлоу приёма |
+
+## Лицензия
+
+Проект распространяется по лицензии [MIT](LICENSE). Copyright (c) 2026 PsychoCatZ.
